@@ -629,13 +629,12 @@ def gerar_declaracao_abnt(emp):
     except ImportError:
         print("  AVISO: python-docx não instalado"); return None
 
+    # Apenas .docx: python-docx não abre o formato binário .doc antigo.
     src = next((f for f in [
         "DECLARAÇÃO DE ATENDIMENTO ABNT.docx",
         "DECLARACAO DE ATENDIMENTO ABNT.docx",
         "DECLARAÇÃO_DE_ATENDIMENTO_ABNT.docx",
         "DECLARACAO_DE_ATENDIMENTO_ABNT.docx",
-        "DECLARAÇÃO DE ATENDIMENTO ABNT.doc",
-        "DECLARACAO DE ATENDIMENTO ABNT.doc",
     ] if os.path.exists(f)), None)
 
     if not src:
@@ -1261,62 +1260,89 @@ def calcular_stats(itens):
         "pct_aprovados":   pct(aprovado),
     }
 
-def gerar_checklists_json(nomes_empreendimentos):
-    """
-    Busca os 3 BDs de checklist no Notion, filtra pelo nome do empreendimento
-    e grava data_checklists.json.
+def _relation_ids(props):
+    """Retorna set de page_ids (normalizados sem hífen) de TODAS as
+    propriedades do tipo 'relation' da página. Notion retorna IDs em UUID
+    com hífens, mas em outros contextos sem — normalizamos p/ comparar."""
+    ids = set()
+    for prop in props.values():
+        if prop.get("type") != "relation":
+            continue
+        for rel in prop.get("relation", []) or []:
+            rid = (rel.get("id") or "").replace("-", "").lower()
+            if rid:
+                ids.add(rid)
+    return ids
 
-    Estrutura do JSON:
-    {
-      "updated_at": "...",
-      "checklists": {
-        "<nome_emp>": {
-          "pre_analise":  { "itens": [...], "stats": {...} },
-          "analise_def":  { "itens": [...], "stats": {...} },
-          "contratacao":  { "itens": [...], "stats": {...} }
-        },
-        ...
-      }
-    }
+def gerar_checklists_json(empreendimentos):
+    """
+    Busca os 4 BDs de checklist no Notion e grava data_checklists.json.
+
+    Casa cada linha de checklist com um empreendimento por RELATION
+    (page_id do empreendimento presente em qualquer campo relation da
+    linha). Como fallback, mantém o match por título — para o caso de
+    algum BD futuro usar título em vez de relação.
+
+    Recebe a lista completa de empreendimentos (dicts), pois precisa
+    do 'id' de cada um para o match por relation.
     """
     print("\n" + "─" * 50)
     print("Buscando checklists de aprovação...")
 
-    # 1. Busca todas as páginas de cada BD (sem filtro — filtramos client-side
-    #    para evitar problemas com nomes parciais ou acentuação)
+    # 1. Busca todas as páginas de cada BD
     paginas_por_tab = {}
     for tab_key, cfg in CHECKLISTS_CONFIG.items():
-        db_id = cfg["db_id"].replace("-", "")  # aceita com ou sem traços
+        db_id = cfg["db_id"].replace("-", "")
         paginas = buscar_paginas(db_id, HEADERS_CL, cfg["label"])
         paginas_por_tab[tab_key] = paginas
 
-    # 2. Para cada empreendimento, localiza as linhas correspondentes
+    # 2. Mapas de lookup — por page_id (relation) e por nome (fallback)
+    ids_para_nome = {
+        (e["id"] or "").replace("-", "").lower(): e["nome"]
+        for e in empreendimentos if e.get("id")
+    }
+    nomes_upper = {e["nome"].strip().upper(): e["nome"] for e in empreendimentos}
+
     resultado = {}
-    nomes_upper = {n.strip().upper(): n for n in nomes_empreendimentos}
+    stats_match = {"por_relation": 0, "por_titulo": 0, "sem_match": 0}
 
     for tab_key, paginas in paginas_por_tab.items():
         for page in paginas:
             props = page.get("properties", {})
-            titulo = _get_nome_titulo(props).strip().upper()
-
-            # Tenta match exato ou contido
             nome_match = None
-            if titulo in nomes_upper:
-                nome_match = nomes_upper[titulo]
-            else:
-                for nu, norig in nomes_upper.items():
-                    if titulo in nu or nu in titulo:
-                        nome_match = norig
-                        break
+
+            # 2a. Match por RELATION (caminho principal)
+            for rid in _relation_ids(props):
+                if rid in ids_para_nome:
+                    nome_match = ids_para_nome[rid]
+                    stats_match["por_relation"] += 1
+                    break
+
+            # 2b. Fallback: match por título (caso o BD não use relation)
+            if not nome_match:
+                titulo = _get_nome_titulo(props).strip().upper()
+                if titulo and titulo != "UNTITLED":
+                    if titulo in nomes_upper:
+                        nome_match = nomes_upper[titulo]
+                    else:
+                        for nu, norig in nomes_upper.items():
+                            if titulo in nu or nu in titulo:
+                                nome_match = norig; break
+                    if nome_match:
+                        stats_match["por_titulo"] += 1
 
             if not nome_match:
-                continue  # página não pertence a nenhum empreendimento da lista
+                stats_match["sem_match"] += 1
+                continue
 
             item = processar_checklist_pagina(page)
-
             resultado.setdefault(nome_match, {})
             resultado[nome_match].setdefault(tab_key, {"itens": []})
             resultado[nome_match][tab_key]["itens"].append(item)
+
+    print(f"  Match por relation: {stats_match['por_relation']}  "
+          f"por titulo: {stats_match['por_titulo']}  "
+          f"sem match: {stats_match['sem_match']}")
 
     # 3. Calcula stats por tab por empreendimento
     for nome, tabs in resultado.items():
@@ -1367,14 +1393,24 @@ def main():
             print(f"\n{'─'*50}")
             print(f"  {emp['nome']} — {emp['status_label']}  (RV{emp['revisao']})")
 
-            gerar_fre(emp)
-            gerar_carta_proposta(emp)
-            gerar_memorial(emp, "HABITACAO")
-            gerar_memorial(emp, "INFRAESTRUTURA")
-            gerar_quadros_abnt(emp, unidades)
-            gerar_codigo_boas_praticas(emp)
-            gerar_declaracao_abnt(emp)
-            gerar_parecer_estrutural(emp)
+            # Cada gerador em seu próprio try/except: falha em um NÃO deve
+            # cancelar os demais para o mesmo empreendimento.
+            for _fn, _label in (
+                (gerar_fre,                 "FRE"),
+                (gerar_carta_proposta,      "Carta Proposta"),
+                (lambda e: gerar_memorial(e, "HABITACAO"),      "Memorial Habitação"),
+                (lambda e: gerar_memorial(e, "INFRAESTRUTURA"), "Memorial Infraestrutura"),
+                (lambda e: gerar_quadros_abnt(e, unidades),     "Quadros ABNT"),
+                (gerar_codigo_boas_praticas,"Código de Boas Práticas"),
+                (gerar_declaracao_abnt,     "Declaração ABNT"),
+                (gerar_parecer_estrutural,  "Parecer Estrutural"),
+            ):
+                try:
+                    _fn(emp)
+                except Exception as _ex:
+                    import traceback
+                    print(f"  ERRO gerando {_label}: {_ex}")
+                    traceback.print_exc()
 
         except Exception as ex:
             import traceback
@@ -1395,8 +1431,18 @@ def main():
     print("=" * 60)
 
     # ── 4. Gera checklists de aprovação ──────────────────────────────────────
-    nomes = [e["nome"] for e in empreendimentos]
-    gerar_checklists_json(nomes)
+    try:
+        gerar_checklists_json(empreendimentos)
+    except Exception as ex:
+        import traceback
+        print(f"ERRO gerando data_checklists.json: {ex}")
+        traceback.print_exc()
+        # grava JSON vazio para o site não quebrar com 404
+        with open("data_checklists.json", "w", encoding="utf-8") as f:
+            json.dump({
+                "updated_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "checklists": {},
+            }, f, ensure_ascii=False, indent=2)
 
     print(f"\n{'=' * 60}")
     print("Concluido!")
