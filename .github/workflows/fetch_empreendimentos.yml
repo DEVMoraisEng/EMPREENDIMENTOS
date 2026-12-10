@@ -108,6 +108,7 @@ jobs:
 
       - name: Nuvem - preparar Node
         if: steps.cf.outputs.ativo == 'true'
+        continue-on-error: true
         uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -125,6 +126,7 @@ jobs:
         id: pi
         if: steps.cf.outputs.ativo == 'true' && steps.mi.outcome == 'success'
         continue-on-error: true
+        timeout-minutes: 10
         run: npx --yes wrangler@4.171.0 deploy -c nuvem/wrangler.jsonc
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
