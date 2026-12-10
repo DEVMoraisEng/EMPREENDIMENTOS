@@ -90,6 +90,51 @@ jobs:
           echo "--- Conteúdo do dist/ ---"
           ls -lh dist/
 
+      # ====================== NUVEM (Cloudflare) — convive com o GitHub Pages até a Tarefa 9 ======================
+      # O site publicado é o dist/ (gerado acima, nada disso é commitado), por isso os passos moram neste workflow.
+      # Sem os segredos da Cloudflare os passos são PULADOS com aviso. Com eles, falha não derruba o GitHub Pages, mas o
+      # último passo deixa a rodada vermelha; o deploy só roda se a montagem passou.
+      - name: Nuvem - conferir segredos da Cloudflare
+        id: cf
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "ativo=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Segredos da Cloudflare ainda não existem neste repositório: publicação na nuvem PULADA."
+          fi
+
+      - name: Nuvem - preparar Node
+        if: steps.cf.outputs.ativo == 'true'
+        continue-on-error: true
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # .doc e .docx são os modelos para baixar; o montador só leva o que a extensão permite, então liga aqui.
+      - name: Nuvem - montar o site interno
+        id: mi
+        if: steps.cf.outputs.ativo == 'true'
+        continue-on-error: true
+        run: python nuvem/montar_site.py interno dist EMPREENDIMENTOS nuvem/site
+        env:
+          MONTAR_EXT_EXTRA: ".doc,.docx"
+
+      - name: Nuvem - publicar o interno
+        id: pi
+        if: steps.cf.outputs.ativo == 'true' && steps.mi.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 10
+        run: npx --yes wrangler@4.171.0 deploy -c nuvem/wrangler.jsonc
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: Nuvem - tirar a pasta nuvem do pacote do GitHub Pages
+        run: rm -rf nuvem
+
       - name: Setup Pages
         uses: actions/configure-pages@v4
 
@@ -101,3 +146,10 @@ jobs:
       - name: Deploy Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      # Falha da nuvem não impediu o GitHub Pages acima, mas a rodada não pode ficar verde.
+      - name: Nuvem - falhar a rodada se a nuvem falhou
+        if: always() && (steps.mi.outcome == 'failure' || steps.pi.outcome == 'failure')
+        run: |
+          echo "::error::A publicação na Cloudflare falhou (veja os passos 'Nuvem - ...'); o GitHub Pages foi publicado normalmente."
+          exit 1
